@@ -173,12 +173,50 @@ def _find_installed_version_id(mc_dir: Path, mc_version: str, loader_type: str,
     return sorted(candidates)[-1]
 
 
+def _launch_vintage_story(mode: dict, info: dict, username: str) -> subprocess.Popen:
+    import vintage_story
+
+    vintage_story.ensure_clientsettings(username=username)
+
+    modpack = mode.get("modpack", {})
+    exe_name = (modpack.get("exe") or vintage_story.DEFAULT_EXE).strip() or vintage_story.DEFAULT_EXE
+    exe_path: Path | None = None
+    saved_exe = info.get("exe")
+    if saved_exe:
+        cand = Path(saved_exe)
+        if cand.is_file():
+            exe_path = cand
+    if not exe_path:
+        exe_path = vintage_story.find_executable(Path(info["path"]), exe_name)
+    if not exe_path:
+        raise RuntimeError(
+            "Исполняемый файл игры не найден. Попробуйте переустановить сборку."
+        )
+
+    cmd = [str(exe_path)] + list(modpack.get("args", []))
+    log.info("[launcher] launching vintage_story: %s (cwd=%s)", cmd, exe_path.parent)
+    return subprocess.Popen(
+        cmd,
+        cwd=str(exe_path.parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
 def launch_mode(mode: dict, username: str) -> subprocess.Popen:
     mode_id = mode["id"]
     installed = _load_installed()
     info = installed.get(mode_id)
     if not info:
         raise RuntimeError("Сборка не установлена")
+
+    loader_type = mode.get("modpack", {}).get("type", "vanilla").lower()
+    if loader_type == "vintage_story":
+        return _launch_vintage_story(mode, info, username)
 
     # Обновляем Minecraft-токен прямо перед запуском: игра должна получить
     # свежий токен (~24ч), иначе лицензионные серверы считают сессию пираткой.

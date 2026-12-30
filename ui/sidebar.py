@@ -506,7 +506,7 @@ class Sidebar(QWidget):
         self._list_layout.insertWidget(self._list_layout.count() - 1, header)
 
     def _populate_list(self, modes: list):
-        """Строит список: сначала серверы, потом разделитель+«Мини игры», потом мини-игры."""
+        """Строит список: серверы, затем «Мини игры», затем «Игры»."""
         while self._list_layout.count() > 1:          # чистим всё, кроме хвостового stretch
             item = self._list_layout.takeAt(0)
             w = item.widget()
@@ -514,7 +514,8 @@ class Sidebar(QWidget):
                 w.deleteLater()
         self._cards = []
         servers   = [m for m in modes if self._category(m) == "server"]
-        minigames = [m for m in modes if self._category(m) != "server"]
+        minigames = [m for m in modes if self._category(m) not in ("server", "game")]
+        games     = [m for m in modes if self._category(m) == "game"]
         if servers:
             self._add_header("Сервер")
             for m in servers:
@@ -522,6 +523,10 @@ class Sidebar(QWidget):
         if minigames:
             self._add_header("Мини игры")
             for m in minigames:
+                self._add_card(m)
+        if games:
+            self._add_header("Игры")
+            for m in games:
                 self._add_card(m)
 
     def _select_card_by_mode(self, mode: dict):

@@ -813,6 +813,90 @@ class MainWindow(QMainWindow):
             self._launching_mode_id = ""
         self._content.set_game_running(running, mode_id)
 
+    def _ensure_dotnet8(self) -> bool:
+        import vintage_story
+        from PyQt6.QtCore import QThread, pyqtSignal, QEventLoop
+        from PyQt6.QtWidgets import QMessageBox, QProgressDialog
+
+        if vintage_story.is_dotnet8_installed():
+            return True
+
+        reply = QMessageBox.question(
+            self,
+            "Требуется .NET 8",
+            "Для запуска Vintage Story необходим .NET 8 Desktop Runtime.\n\n"
+            "Скачать и установить его сейчас?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+
+        class _DotNetWorker(QThread):
+            progress = pyqtSignal(str, float)
+            done = pyqtSignal(bool)
+            error = pyqtSignal(str)
+
+            def run(self):
+                try:
+                    ok = vintage_story.download_and_install_dotnet8(
+                        lambda msg, frac: self.progress.emit(msg, frac)
+                    )
+                    self.done.emit(ok)
+                except Exception as exc:
+                    self.error.emit(str(exc))
+
+        dlg = QProgressDialog("Подготовка к загрузке .NET 8...", None, 0, 100, self)
+        dlg.setWindowTitle("Установка .NET 8 Desktop Runtime")
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dlg.setCancelButton(None)
+        dlg.setMinimumDuration(0)
+        dlg.setMinimumWidth(380)
+        dlg.setStyleSheet(DARK_GLASS_QSS)
+        dlg.setValue(0)
+        dlg.show()
+
+        result = {"ok": False, "err": None}
+        loop = QEventLoop(self)
+        worker = _DotNetWorker(self)
+
+        def _on_prog(msg: str, frac: float):
+            dlg.setLabelText(msg)
+            if frac < 0:
+                dlg.setRange(0, 0)
+            else:
+                dlg.setRange(0, 100)
+                dlg.setValue(max(0, min(100, int(frac * 100))))
+
+        def _on_done(ok: bool):
+            result["ok"] = ok
+            loop.quit()
+
+        def _on_error(err: str):
+            result["err"] = err
+            loop.quit()
+
+        worker.progress.connect(_on_prog)
+        worker.done.connect(_on_done)
+        worker.error.connect(_on_error)
+        worker.start()
+        loop.exec()
+        worker.wait()
+        dlg.close()
+
+        if result["err"]:
+            QMessageBox.warning(self, "Ошибка установки .NET 8", str(result["err"]))
+            return False
+        if not vintage_story.is_dotnet8_installed():
+            QMessageBox.warning(
+                self,
+                "Ошибка установки .NET 8",
+                ".NET 8 Desktop Runtime не обнаружен после установки. "
+                "Попробуйте установить его вручную с сайта Microsoft.",
+            )
+            return False
+        return True
+
     def _on_play(self, mode: dict):
         import launcher as mc_launcher
         if getattr(self, "_running_mode_id", "") == mode.get("id", ""):
@@ -823,6 +907,10 @@ class MainWindow(QMainWindow):
                     "Вы не можете присоединиться — игра уже запущена."
                 )
             return
+        loader_type = mode.get("modpack", {}).get("type", "").lower()
+        if loader_type == "vintage_story":
+            if not self._ensure_dotnet8():
+                return
         # Сразу показываем "Запуск игры..." и меняем статус (только у кнопки ЭТОГО режима)
         self._launching_mode_id = mode.get("id", "")
         self._content.set_game_launching(self._launching_mode_id)
@@ -844,11 +932,13 @@ class MainWindow(QMainWindow):
             return
         self._running_proc = proc
 
+        game_title = mode.get("name", "игру") if loader_type == "vintage_story" else "Minecraft"
+
         def _kill_game():
             from PyQt6.QtWidgets import QMessageBox
             reply = QMessageBox.question(
                 self, "Завершить игру",
-                "Вы точно хотите завершить Minecraft?",
+                f"Вы точно хотите завершить {game_title}?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -858,7 +948,7 @@ class MainWindow(QMainWindow):
         self._content.connect_kill(lambda: _kill_game())
 
         log_dialog = LogDialog(self)
-        log_dialog.set_title(f"Minecraft — {mode.get('name', '')}")
+        log_dialog.set_title(f"{game_title} — {mode.get('name', '')}")
 
         import threading, time, playtime as pt
         _start_time = time.time()

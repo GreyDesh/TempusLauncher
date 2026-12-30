@@ -1,15 +1,17 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 import zipfile
 from pathlib import Path
 from typing import Callable
 
 import requests
 
-from config import MINECRAFT_DIR, SHARED_MC_DIR, JAVA_DIR, INSTALLED_FILE, CACHE_DIR
+from config import MINECRAFT_DIR, SHARED_MC_DIR, JAVA_DIR, INSTALLED_FILE, CACHE_DIR, BASE_DIR
 
 ProgressCallback = Callable[[str, float], None]
 
@@ -42,9 +44,107 @@ _PRESERVE_FILES = {
 }
 
 
-def _safe_extractall(zip_path: Path, dest: Path, is_update: bool = False):
+_7Z_MAGIC = b"7z\xbc\xaf\x27\x1c"
+
+
+def _is_7z_file(path: Path) -> bool:
+    """Определяет 7z-архив по сигнатуре первых 6 байт."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(6) == _7Z_MAGIC
+    except OSError:
+        return False
+
+
+def _find_7zr() -> Path:
+    """Находит распаковщик 7zr.exe / 7z.exe."""
+    candidates = [BASE_DIR / "assets" / "7zr.exe"]
+    for name in ("7zr", "7z"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    candidates.append(Path(r"C:\Program Files\7-Zip\7z.exe"))
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise RuntimeError("Распаковщик 7zr.exe не найден (ожидался в launcher/assets/7zr.exe).")
+
+
+def _extract_7z(
+    archive_path: Path,
+    dest: Path,
+    on_progress: ProgressCallback = None,
+    is_update: bool = False,
+    label: str = "Распаковка сборки...",
+):
+    """Распаковывает .7z архив через 7zr.exe с парсингом прогресса (-bsp1)."""
+    exe = _find_7zr()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    cmd = [str(exe), "x", str(archive_path), f"-o{dest}", "-y", "-bsp1", "-bso0"]
+    if is_update:
+        for fname in _PRESERVE_FILES:
+            if (dest / fname).exists():
+                cmd.append(f"-x!{fname}")
+
+    if on_progress:
+        on_progress(label, 0.0)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    last_pct = -1
+    tail = b""
+    if proc.stdout is not None:
+        while True:
+            chunk = proc.stdout.read(128)
+            if not chunk:
+                break
+            buf = tail + chunk
+            matches = re.findall(rb"(\d{1,3})%", buf)
+            for m in matches:
+                pct = max(0, min(100, int(m)))
+                if pct > last_pct:
+                    last_pct = pct
+                    if on_progress:
+                        on_progress(label, pct / 100.0)
+            tail = buf[-8:]
+
+    err_thread.join(timeout=5)
+    rc = proc.wait()
+    if rc != 0:
+        err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Ошибка распаковки 7z (код {rc}): {err_text or 'неизвестная ошибка'}")
+
+    if on_progress:
+        on_progress(label, 1.0)
+
+
+def _safe_extractall(zip_path: Path, dest: Path, is_update: bool = False, on_progress: ProgressCallback = None):
     """extractall с защитой от path traversal и недопустимых символов в именах.
-    При is_update=True не перезаписывает пользовательские файлы."""
+    Поддерживает .zip и .7z. При is_update=True не перезаписывает пользовательские файлы."""
+    if _is_7z_file(zip_path):
+        _extract_7z(zip_path, dest, on_progress=on_progress, is_update=is_update)
+        return
     dest_resolved = dest.resolve()
     with zipfile.ZipFile(zip_path, "r") as z:
         for member in z.infolist():
@@ -411,6 +511,10 @@ def install_mode(mode: dict, on_progress: ProgressCallback, launcher_config: dic
 
     mode_dir.mkdir(parents=True, exist_ok=True)
 
+    if loader_type == "vintage_story":
+        _install_vintage_story(mode_id, modpack, mode_dir, on_progress, is_update)
+        return
+
     # Резолвим java_url: сначала ключ из секции java, затем прямой url
     java_url = None
     java_key = modpack.get("java") or "default"
@@ -768,6 +872,93 @@ def _install_legacy(mode_id: str, modpack: dict, mode_dir: Path,
         "version": modpack.get("version", "unknown"),
         "path": str(mode_dir),
         "java": str(java_path) if java_path else None,
+    }
+    _save_installed(installed)
+    on_progress("Установка завершена!", 1.0)
+
+
+def _install_vintage_story(mode_id: str, modpack: dict, mode_dir: Path,
+                           on_progress: ProgressCallback, is_update: bool = False):
+    """Установка сборки Vintage Story одним ZIP-архивом (без Java)."""
+    import vintage_story
+
+    zip_url = (modpack.get("zip_url") or "").strip()
+    if not zip_url:
+        raise RuntimeError("Не указана ссылка (zip_url) на архив Vintage Story")
+
+    # Нормализация Dropbox-ссылки для прямого скачивания
+    if "dropbox.com" in zip_url and "dl=0" in zip_url:
+        zip_url = zip_url.replace("dl=0", "dl=1")
+
+    cache_dir = CACHE_DIR / mode_id
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = cache_dir / "modpack.zip"
+
+    try:
+        on_progress("Скачивание сборки...", 0.0)
+        _download_file(zip_url, zip_path, on_progress, "Скачивание сборки...")
+
+        is_7z = _is_7z_file(zip_path)
+        is_zip = (not is_7z) and zipfile.is_zipfile(zip_path)
+        if not is_7z and not is_zip:
+            zip_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                "Скачанный файл не является корректным ZIP или 7z архивом "
+                "(проверьте прямую ссылку dl=1)."
+            )
+
+        # Чистим содержимое папки режима перед распаковкой, чтобы не оставались старые моды
+        if mode_dir.exists():
+            for child in list(mode_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink(missing_ok=True)
+        else:
+            mode_dir.mkdir(parents=True, exist_ok=True)
+
+        if is_7z:
+            _extract_7z(zip_path, mode_dir, on_progress=on_progress, is_update=False, label="Распаковка сборки...")
+        else:
+            # Распаковка с защитой от path traversal и обновлением прогресса
+            dest_resolved = mode_dir.resolve()
+            with zipfile.ZipFile(zip_path, "r") as z:
+                members = z.infolist()
+                total = max(len(members), 1)
+                for idx, member in enumerate(members, start=1):
+                    clean_name = _sanitize_path(member.filename)
+                    if not clean_name:
+                        continue
+                    target = (mode_dir / clean_name).resolve()
+                    if not target.is_relative_to(dest_resolved):
+                        continue
+                    if member.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with z.open(member) as src, open(target, "wb") as dst:
+                            shutil.copyfileobj(src, dst, length=1 << 20)
+                    if on_progress and (idx == total or idx % 10 == 0):
+                        on_progress("Распаковка сборки...", idx / total)
+    finally:
+        zip_path.unlink(missing_ok=True)
+
+    exe_name = (modpack.get("exe") or vintage_story.DEFAULT_EXE).strip() or vintage_story.DEFAULT_EXE
+    exe_path = vintage_story.find_executable(mode_dir, exe_name)
+    if not exe_path:
+        raise RuntimeError(
+            f"Исполняемый файл '{exe_name}' не найден в распакованной сборке."
+        )
+
+    vintage_story.ensure_clientsettings()
+
+    installed = _load_installed()
+    installed[mode_id] = {
+        "version": modpack.get("version", "1.0.0"),
+        "path": str(mode_dir),
+        "java": None,
+        "type": "vintage_story",
+        "exe": str(exe_path),
     }
     _save_installed(installed)
     on_progress("Установка завершена!", 1.0)
