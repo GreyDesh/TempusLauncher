@@ -65,13 +65,12 @@ def ensure_clientsettings(
     uuid: str | None = None,
     appdata_dir: Path | None = None,
 ) -> Path:
-    """Создаёт clientsettings.json с UUID и ником игрока, если файла ещё нет.
-    Существующий файл не перезаписывает.
+    """Проверяет %APPDATA%/VintagestoryData/clientsettings.json:
+    - если файла нет — создаёт его с UUID и ником игрока;
+    - если файл есть, но playeruid или playername отличаются — обновляет их,
+      сохраняя все остальные настройки игры.
     """
     path = get_clientsettings_path(appdata_dir)
-    if path.exists():
-        log.debug("[vs] clientsettings.json уже существует: %s", path)
-        return path
 
     settings: dict = {}
     if username is None or uuid is None:
@@ -81,13 +80,42 @@ def ensure_clientsettings(
         except Exception as e:
             log.warning("[vs] не удалось загрузить настройки auth_client: %s", e)
 
-    player_uid = uuid if uuid is not None else settings.get("uuid", "")
-    player_name = username if username is not None else settings.get("username", "")
+    player_uid = str(uuid if uuid is not None else settings.get("uuid", ""))
+    player_name = str(username if username is not None else settings.get("username", ""))
+
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception as e:
+            log.warning("[vs] повреждён clientsettings.json (%s) — пересоздаём", e)
+            data = {}
+
+        str_settings = data.get("stringSettings")
+        if not isinstance(str_settings, dict):
+            str_settings = {}
+            data["stringSettings"] = str_settings
+
+        changed = False
+        if player_uid and str_settings.get("playeruid") != player_uid:
+            str_settings["playeruid"] = player_uid
+            changed = True
+        if player_name and str_settings.get("playername") != player_name:
+            str_settings["playername"] = player_name
+            changed = True
+
+        if changed:
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            log.info("[vs] обновлён clientsettings.json: %s (playername=%s)", path, player_name)
+        else:
+            log.debug("[vs] clientsettings.json актуален: %s", path)
+        return path
 
     payload = {
         "stringSettings": {
-            "playeruid": str(player_uid),
-            "playername": str(player_name),
+            "playeruid": player_uid,
+            "playername": player_name,
         }
     }
 
