@@ -102,6 +102,7 @@ class MainWindow(QMainWindow):
     _friends_update_signal = pyqtSignal()  # SSE 'friends_updated' -> маршалинг в UI-поток
     _agent_connect_signal = pyqtSignal(str, int)  # (host, port)
     _agent_disconnect_signal = pyqtSignal()
+    _app_update_signal = pyqtSignal(str)          # новая версия app с GitHub Releases
 
     def __init__(self, config: dict, news: list, username: str):
         super().__init__()
@@ -135,10 +136,18 @@ class MainWindow(QMainWindow):
         self._sse_connected_signal.connect(self._on_sse_connected)
         self._agent_connect_signal.connect(self._on_agent_connect)
         self._agent_disconnect_signal.connect(self._on_agent_disconnect)
+        self._app_update_signal.connect(self._on_app_update_found)
         self._init_local_api()
         self._start_watcher()
         QTimer.singleShot(1500, self.refresh_chat_unread)   # непрочитанное на старте
         QTimer.singleShot(2500, self._preload_chats)        # прогрев кэша переписок
+        # Резервная периодическая проверка GitHub Releases (независимо от сервера/SSE),
+        # чтобы лаунчер мог обновиться даже при недоступном сервере.
+        QTimer.singleShot(30_000, self._check_app_update)
+        self._github_update_timer = QTimer(self)
+        self._github_update_timer.setInterval(30 * 60 * 1000)  # раз в 30 минут
+        self._github_update_timer.timeout.connect(self._check_app_update)
+        self._github_update_timer.start()
         # Создаём диалог аккаунта заранее чтобы OpenGL-контекст
         # инициализировался до первого показа (без мигания)
         self._account_dlg = AccountDialog(username, self, getattr(self, "_web_profile", None))
@@ -1543,43 +1552,70 @@ class MainWindow(QMainWindow):
         # Проверка обновления лаунчера (новая схема)
         self._check_app_update()
 
+    def _on_app_update_found(self, latest: str):
+        if not hasattr(self, "_update_shown_ver"):
+            self._update_shown_ver = ""
+        if latest and latest != self._update_shown_ver:
+            self._update_shown_ver = latest
+            self._sidebar.show_update_banner(latest)
+
     def _check_app_update(self):
-        # Сверяет версию строго с GitHub Releases (где публикуются релизы app.zip).
-        try:
-            import sys, json, requests
-            from pathlib import Path
-            if not hasattr(self, "_update_shown_ver"):
-                self._update_shown_ver = ""
-            state_f = Path(sys.executable).parent / "state.json"
-            if not state_f.exists():
-                return
-            running = json.loads(state_f.read_text(encoding="utf-8")).get("app_ver", "")
-            if not running:
-                return
+        # Сверяет версию строго с GitHub Releases (в фоновом потоке, с ETag-кэшем,
+        # чтобы не фризить UI и не тратить лимит GitHub API при 304 Not Modified).
+        if getattr(self, "_update_check_busy", False):
+            return
+        self._update_check_busy = True
+
+        import threading
+
+        def _worker():
             try:
-                gh = requests.get(
+                import sys, json, requests
+                from pathlib import Path
+                state_f = Path(sys.executable).parent / "state.json"
+                if not state_f.exists():
+                    return
+                running = json.loads(state_f.read_text(encoding="utf-8")).get("app_ver", "")
+                if not running:
+                    return
+
+                headers = {"User-Agent": "TempusLauncher"}
+                etag = getattr(self, "_github_release_etag", "")
+                if etag:
+                    headers["If-None-Match"] = etag
+
+                r = requests.get(
                     "https://api.github.com/repos/GreyDesh/TempusLauncher/releases/latest",
-                    headers={"User-Agent": "TempusLauncher"},
+                    headers=headers,
                     timeout=6,
-                ).json()
-                latest = (gh.get("tag_name") or "").lstrip("v")
+                )
+                if r.status_code == 304:
+                    return
+                if r.status_code != 200:
+                    return
+                new_etag = r.headers.get("ETag")
+                if new_etag:
+                    self._github_release_etag = new_etag
+
+                latest = (r.json().get("tag_name") or "").lstrip("v")
+
+                def _parse_ver(v: str):
+                    try:
+                        return tuple(int(x) for x in v.split("."))
+                    except Exception:
+                        return ()
+
+                # Показываем баннер только если на GitHub версия СТРОГО новее текущей
+                latest_parsed = _parse_ver(latest)
+                running_parsed = _parse_ver(running)
+                if latest_parsed and running_parsed and latest_parsed > running_parsed:
+                    self._app_update_signal.emit(latest)
             except Exception:
-                return
+                pass
+            finally:
+                self._update_check_busy = False
 
-            def _parse_ver(v: str):
-                try:
-                    return tuple(int(x) for x in v.split("."))
-                except Exception:
-                    return ()
-
-            # Показываем баннер только если на GitHub версия СТРОГО новее текущей
-            latest_parsed = _parse_ver(latest)
-            running_parsed = _parse_ver(running)
-            if latest_parsed and running_parsed and latest_parsed > running_parsed and latest != self._update_shown_ver:
-                self._update_shown_ver = latest
-                self._sidebar.show_update_banner(latest)
-        except Exception:
-            pass
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _restart_for_update(self):
         # Баннер Updater, при нажатии закроет лаунчер (mutex освободится) и запустит updater, который скачет новую версию и стартанет лаунчер. Затем закрываем текущий экземпляр.
